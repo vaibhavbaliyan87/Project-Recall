@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Next.js
+.next/
+out/
+
+# Production
+build/
+dist/
+
+# Tauri
+src-tauri/target/
+src-tauri/gen/schemas/
+src-tauri/icons
+
+# Debug
+*.log
+npm-debug.log*
+
+# Local env files
+.env*.local
+.env
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# App generated folders (runtime)
+screenshots/
+videos/
+models/
+*.db
+settings.json
