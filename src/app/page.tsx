@@ -5,7 +5,7 @@ export default function Home() {
     <div className="min-h-screen bg-[#050505] text-white flex items-center justify-center">
       <div className="text-center">
         <h1 className="text-4xl font-bold mb-4">Project Recall</h1>
-        <p className="text-neutral-400">Hello World! Tauri v2 + Next.js</p>
+        <p className="text-neutral-400 mb-2">Background screenshot capture is running!</p>
       </div>
     </div>
   );
