@@ -1,6 +1,6 @@
 [package]
 name = "project-recall"
-version = "0.4.0"
+version = "0.5.0"
 description = "An offline semantic indexing engine built with Tauri."
 authors = ["Vaibhav Kumar Baliyan"]
 edition = "2024"
@@ -24,3 +24,6 @@ xcap = "=0.8.1"
 chrono = "=0.4.42"
 image = { version = "=0.25.9", features = ["png"] }
 sha2 = "=0.10.9"
+
+[profile.dev.package."*"]
+opt-level = 3

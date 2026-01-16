@@ -6,6 +6,7 @@ use chrono::Local;
 use xcap::Monitor;
 use sha2::{Sha256, Digest};
 use std::sync::atomic::{AtomicBool, Ordering};
+use image::imageops::FilterType;
 
 struct AppState {
     is_recording_video: AtomicBool,
@@ -19,7 +20,7 @@ fn start_background_capture(app: &AppHandle, state: Arc<AppState>) {
         fs::create_dir_all(&storage_path).expect("Failed to create screenshot directory");
     }
 
-    println!("Screenshot capture started with state management. Saving to: {:?}", storage_path);
+    println!("Screenshot capture started (1080p grayscale). Saving to: {:?}", storage_path);
 
     let path_clone = storage_path.clone();
 
@@ -34,17 +35,18 @@ fn start_background_capture(app: &AppHandle, state: Arc<AppState>) {
             
             if is_paused {
                 if !was_paused {
-                    println!("Video is recording. Screenshots paused.");
+                    println!("Video recording. Screenshots paused.");
                     was_paused = true;
                 }
                 continue;
             }
 
             if was_paused {
-                println!("Recording stopped. Resuming screenshots.");
+                println!("Resuming screenshots.");
                 was_paused = false;
             }
 
+            let start = std::time::Instant::now();
             let monitors = Monitor::all().unwrap_or_else(|e| {
                 eprintln!("Failed to list monitors: {}", e);
                 vec![]
@@ -53,22 +55,32 @@ fn start_background_capture(app: &AppHandle, state: Arc<AppState>) {
             if let Some(monitor) = monitors.first() {
                 match monitor.capture_image() {
                     Ok(raw_image) => {
+                        let resized = image::imageops::resize(
+                            &raw_image, 
+                            1920, 
+                            1080, 
+                            FilterType::Lanczos3
+                        );
+                        let processed_image = image::DynamicImage::ImageRgba8(resized).grayscale();
+
                         let mut hasher = Sha256::new();
-                        hasher.update(raw_image.as_raw());
+                        hasher.update(processed_image.as_bytes());
                         let result = hasher.finalize();
                         let current_hash = format!("{:x}", result);
 
                         if current_hash != last_hash {
                             let now = Local::now();
-                            let filename = format!("{}.png", now.format("%Y-%m-%d_%H-%M-%S-%3f"));
+                            let filename = format!("{}.jpg", now.format("%Y-%m-%d_%H-%M-%S-%3f"));
                             let file_path = path_clone.join(&filename);
 
-                            match raw_image.save(&file_path) {
+                            match processed_image.save(&file_path) {
                                 Ok(_) => {
-                                    println!("Saved: {} | Hash: {}...", filename, &current_hash[..8]);
+                                    let elapsed = start.elapsed();
+                                    println!("Saved: {} ({:?}) | Hash: {}...", 
+                                        filename, elapsed, &current_hash[..8]);
                                     last_hash = current_hash;
                                 }
-                                Err(e) => eprintln!("Failed to save image: {}", e),
+                                Err(e) => eprintln!("Save failed: {}", e),
                             }
                         } else {
                             println!("Skipped (duplicate)");
@@ -88,9 +100,9 @@ fn toggle_recording_state(state: tauri::State<Arc<AppState>>) -> bool {
     state.is_recording_video.store(new_state, Ordering::Relaxed);
     
     if new_state {
-        println!("VIDEO MODE ON - Screenshots paused");
+        println!("VIDEO MODE ON");
     } else {
-        println!("VIDEO MODE OFF - Screenshots resumed");
+        println!("VIDEO MODE OFF");
     }
     
     new_state
@@ -105,7 +117,7 @@ fn get_recording_state(state: tauri::State<Arc<AppState>>) -> bool {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            println!("Project Recall starting with State Manager...");
+            println!("Project Recall v0.1 starting...");
 
             let state = Arc::new(AppState {
                 is_recording_video: AtomicBool::new(false),
