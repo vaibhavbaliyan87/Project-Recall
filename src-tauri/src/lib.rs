@@ -7,20 +7,22 @@ use xcap::Monitor;
 use sha2::{Sha256, Digest};
 use std::sync::atomic::{AtomicBool, Ordering};
 use image::imageops::FilterType;
+use rusty_tesseract::{Args, Image};
 
 struct AppState {
     is_recording_video: AtomicBool,
+    base_path: std::path::PathBuf,
 }
 
-fn start_background_capture(app: &AppHandle, state: Arc<AppState>) {
-    let app_data = app.path().app_data_dir().expect("Failed to get app data directory");
-    let storage_path = app_data.join("screenshots");
+fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
+    let storage_path = state.base_path.join("screenshots");
 
     if !storage_path.exists() {
         fs::create_dir_all(&storage_path).expect("Failed to create screenshot directory");
     }
 
-    println!("Screenshot capture started (1080p grayscale). Saving to: {:?}", storage_path);
+    println!("Screenshot capture with OCR initialized");
+    println!("   Storage: {:?}", storage_path);
 
     let path_clone = storage_path.clone();
 
@@ -35,20 +37,21 @@ fn start_background_capture(app: &AppHandle, state: Arc<AppState>) {
             
             if is_paused {
                 if !was_paused {
-                    println!("Video recording. Screenshots paused.");
+                    println!("Screenshots paused (video recording)");
                     was_paused = true;
                 }
                 continue;
             }
 
             if was_paused {
-                println!("Resuming screenshots.");
+                println!("Screenshots resumed");
                 was_paused = false;
             }
 
             let start = std::time::Instant::now();
+            
             let monitors = Monitor::all().unwrap_or_else(|e| {
-                eprintln!("Failed to list monitors: {}", e);
+                eprintln!("Monitor enumeration failed: {}", e);
                 vec![]
             });
 
@@ -61,29 +64,48 @@ fn start_background_capture(app: &AppHandle, state: Arc<AppState>) {
                             1080, 
                             FilterType::Lanczos3
                         );
-                        let processed_image = image::DynamicImage::ImageRgba8(resized).grayscale();
+                        let processed = image::DynamicImage::ImageRgba8(resized).grayscale();
 
                         let mut hasher = Sha256::new();
-                        hasher.update(processed_image.as_bytes());
-                        let result = hasher.finalize();
-                        let current_hash = format!("{:x}", result);
+                        hasher.update(processed.as_bytes());
+                        let current_hash = format!("{:x}", hasher.finalize());
 
                         if current_hash != last_hash {
                             let now = Local::now();
                             let filename = format!("{}.jpg", now.format("%Y-%m-%d_%H-%M-%S-%3f"));
                             let file_path = path_clone.join(&filename);
+                            let file_path_str = file_path.to_string_lossy().to_string();
 
-                            match processed_image.save(&file_path) {
+                            match processed.save(&file_path) {
                                 Ok(_) => {
+                                    let args = Args {
+                                        lang: "eng".to_string(),
+                                        ..Default::default()
+                                    };
+
+                                    match Image::from_path(&file_path_str) {
+                                        Ok(img) => {
+                                            match rusty_tesseract::image_to_string(&img, &args) {
+                                                Ok(text) => {
+                                                    let ocr_text = text.trim();
+                                                    if !ocr_text.is_empty() {
+                                                        println!("OCR extracted {} chars", ocr_text.len());
+                                                        let preview: String = ocr_text.chars().take(100).collect();
+                                                        println!("   Preview: {}...", preview);
+                                                    }
+                                                }
+                                                Err(e) => eprintln!("OCR Failed: {}", e),
+                                            }
+                                        }
+                                        Err(e) => eprintln!("Failed to load image for OCR: {}", e),
+                                    }
+
                                     let elapsed = start.elapsed();
-                                    println!("Saved: {} ({:?}) | Hash: {}...", 
-                                        filename, elapsed, &current_hash[..8]);
+                                    println!("{} ({:?})", filename, elapsed);
                                     last_hash = current_hash;
                                 }
                                 Err(e) => eprintln!("Save failed: {}", e),
                             }
-                        } else {
-                            println!("Skipped (duplicate)");
                         }
                     }
                     Err(e) => eprintln!("Capture failed: {}", e),
@@ -99,12 +121,7 @@ fn toggle_recording_state(state: tauri::State<Arc<AppState>>) -> bool {
     let new_state = !current;
     state.is_recording_video.store(new_state, Ordering::Relaxed);
     
-    if new_state {
-        println!("VIDEO MODE ON");
-    } else {
-        println!("VIDEO MODE OFF");
-    }
-    
+    println!("{}", if new_state { "Video mode: ON" } else { "Video mode: OFF" });
     new_state
 }
 
@@ -117,14 +134,27 @@ fn get_recording_state(state: tauri::State<Arc<AppState>>) -> bool {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            println!("Project Recall v0.1 starting...");
+            let base_path = app.path().app_data_dir()
+                .expect("Failed to get AppData directory");
+            
+            if !base_path.exists() {
+                fs::create_dir_all(&base_path).expect("Failed to create app data directory");
+            }
+            
+            println!("═══════════════════════════════════════");
+            println!("  Project Recall v0.6.0");
+            println!("  Now with OCR!");
+            println!("  Data Path: {:?}", base_path);
+            println!("═══════════════════════════════════════");
 
             let state = Arc::new(AppState {
                 is_recording_video: AtomicBool::new(false),
+                base_path: base_path,
             });
 
             app.manage(state.clone());
             start_background_capture(app.handle(), state);
+            
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
