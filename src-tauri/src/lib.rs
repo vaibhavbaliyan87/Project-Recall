@@ -8,6 +8,7 @@ use sha2::{Sha256, Digest};
 use std::sync::atomic::{AtomicBool, Ordering};
 use image::imageops::FilterType;
 use rusty_tesseract::{Args, Image};
+use rusqlite::{params, Connection};
 
 struct AppState {
     is_recording_video: AtomicBool,
@@ -16,17 +17,34 @@ struct AppState {
 
 fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
     let storage_path = state.base_path.join("screenshots");
+    let db_path = state.base_path.join("history.db");
 
     if !storage_path.exists() {
         fs::create_dir_all(&storage_path).expect("Failed to create screenshot directory");
     }
 
-    println!("Screenshot capture with OCR initialized");
-    println!("   Storage: {:?}", storage_path);
+    println!("Screenshot capture with SQLite storage initialized");
+    println!("   Screenshots: {:?}", storage_path);
+    println!("   Database: {:?}", db_path);
 
     let path_clone = storage_path.clone();
 
     thread::spawn(move || {
+        let conn = Connection::open(&db_path).expect("Failed to open database");
+
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS screenshots (
+                id INTEGER PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                ocr_text TEXT
+            )",
+            []
+        ).expect("Failed to create table");
+
+        println!("Database ready!");
+
         let mut last_hash: String = String::new();
         let mut was_paused = false;
 
@@ -72,36 +90,37 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
 
                         if current_hash != last_hash {
                             let now = Local::now();
+                            let timestamp_str = now.format("%Y-%m-%d %H:%M:%S.%3f").to_string();
                             let filename = format!("{}.jpg", now.format("%Y-%m-%d_%H-%M-%S-%3f"));
                             let file_path = path_clone.join(&filename);
                             let file_path_str = file_path.to_string_lossy().to_string();
 
                             match processed.save(&file_path) {
                                 Ok(_) => {
+                                    let mut ocr_text = String::new(); 
                                     let args = Args {
                                         lang: "eng".to_string(),
                                         ..Default::default()
                                     };
 
-                                    match Image::from_path(&file_path_str) {
-                                        Ok(img) => {
-                                            match rusty_tesseract::image_to_string(&img, &args) {
-                                                Ok(text) => {
-                                                    let ocr_text = text.trim();
-                                                    if !ocr_text.is_empty() {
-                                                        println!("OCR extracted {} chars", ocr_text.len());
-                                                        let preview: String = ocr_text.chars().take(100).collect();
-                                                        println!("   Preview: {}...", preview);
-                                                    }
-                                                }
-                                                Err(e) => eprintln!("OCR Failed: {}", e),
-                                            }
+                                    if let Ok(img) = Image::from_path(&file_path_str) {
+                                        if let Ok(text) = rusty_tesseract::image_to_string(&img, &args) {
+                                            ocr_text = text.trim().to_string();
                                         }
-                                        Err(e) => eprintln!("Failed to load image for OCR: {}", e),
                                     }
 
-                                    let elapsed = start.elapsed();
-                                    println!("{} ({:?})", filename, elapsed);
+                                    match conn.execute(
+                                        "INSERT INTO screenshots (file_path, hash, timestamp, ocr_text) VALUES (?1, ?2, ?3, ?4)",
+                                        params![file_path_str, current_hash, timestamp_str, ocr_text]
+                                    ) {
+                                        Ok(_) => {
+                                            let elapsed = start.elapsed();
+                                            println!("Saved to DB: {} ({:?}) | OCR: {} chars", 
+                                                filename, elapsed, ocr_text.len());
+                                        }
+                                        Err(e) => eprintln!("DB Error: {}", e),
+                                    }
+
                                     last_hash = current_hash;
                                 }
                                 Err(e) => eprintln!("Save failed: {}", e),
@@ -142,8 +161,8 @@ pub fn run() {
             }
             
             println!("═══════════════════════════════════════");
-            println!("  Project Recall v0.6.0");
-            println!("  Now with OCR!");
+            println!("  Project Recall v0.7.0");
+            println!("  Now with SQLite Storage!");
             println!("  Data Path: {:?}", base_path);
             println!("═══════════════════════════════════════");
 
