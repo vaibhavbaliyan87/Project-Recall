@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "project-recall",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "identifier": "io.github.vaibhavbaliyan87.project-recall",
   "build": {
     "frontendDist": "../out",

@@ -1,6 +1,6 @@
 [package]
 name = "project-recall"
-version = "0.7.0"
+version = "0.8.0"
 description = "An offline semantic indexing engine built with Tauri."
 authors = ["Vaibhav Kumar Baliyan"]
 edition = "2024"
@@ -26,6 +26,7 @@ image = { version = "=0.25.9", features = ["png"] }
 sha2 = "=0.10.9"
 rusty-tesseract = "=1.1.10"
 rusqlite = { version = "=0.38.0", features = ["bundled"] }
+fastembed = "=5.8.1"
 
 [profile.dev.package."*"]
 opt-level = 3

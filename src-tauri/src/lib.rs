@@ -1,6 +1,6 @@
 use std::{thread, time::Duration};
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::{Manager, AppHandle};
 use chrono::Local;
 use xcap::Monitor;
@@ -9,10 +9,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use image::imageops::FilterType;
 use rusty_tesseract::{Args, Image};
 use rusqlite::{params, Connection};
+use fastembed::{TextEmbedding, InitOptions, EmbeddingModel};
+use serde_json;
 
 struct AppState {
     is_recording_video: AtomicBool,
+    is_model_ready: AtomicBool,
     base_path: std::path::PathBuf,
+    model: Arc<Mutex<Option<TextEmbedding>>>,
 }
 
 fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
@@ -23,11 +27,12 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
         fs::create_dir_all(&storage_path).expect("Failed to create screenshot directory");
     }
 
-    println!("Screenshot capture with SQLite storage initialized");
+    println!("Full pipeline initialized: Capture -> OCR -> Embed -> Store");
     println!("   Screenshots: {:?}", storage_path);
     println!("   Database: {:?}", db_path);
 
     let path_clone = storage_path.clone();
+    let model_ref = state.model.clone();
 
     thread::spawn(move || {
         let conn = Connection::open(&db_path).expect("Failed to open database");
@@ -38,12 +43,28 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
                 file_path TEXT NOT NULL,
                 hash TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
-                ocr_text TEXT
+                ocr_text TEXT,
+                vector_json TEXT
             )",
             []
         ).expect("Failed to create table");
 
-        println!("Database ready!");
+        let columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(screenshots)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        
+        if !columns.contains(&"vector_json".to_string()) {
+            println!("Migrating database: Adding vector_json column...");
+            conn.execute("ALTER TABLE screenshots ADD COLUMN vector_json TEXT", [])
+                .expect("Failed to add vector_json column");
+            println!("Database migration complete!");
+        }
+
+        println!("Database ready with vector support!");
 
         let mut last_hash: String = String::new();
         let mut was_paused = false;
@@ -51,11 +72,11 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
         loop {
             thread::sleep(Duration::from_secs(2));
 
-            let is_paused = state.is_recording_video.load(Ordering::Relaxed);
+            let is_paused = state.is_recording_video.load(Ordering::Acquire);
             
             if is_paused {
                 if !was_paused {
-                    println!("Screenshots paused (video recording)");
+                    println!("Screenshots paused");
                     was_paused = true;
                 }
                 continue;
@@ -97,7 +118,9 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
 
                             match processed.save(&file_path) {
                                 Ok(_) => {
-                                    let mut ocr_text = String::new(); 
+                                    let mut ocr_text = String::new();
+                                    let mut vector_json = String::new();
+                                    
                                     let args = Args {
                                         lang: "eng".to_string(),
                                         ..Default::default()
@@ -106,17 +129,38 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
                                     if let Ok(img) = Image::from_path(&file_path_str) {
                                         if let Ok(text) = rusty_tesseract::image_to_string(&img, &args) {
                                             ocr_text = text.trim().to_string();
+
+                                            if !ocr_text.is_empty() && state.is_model_ready.load(Ordering::Acquire) {
+                                                let documents = vec![ocr_text.clone()];
+                                                let mut model_lock = model_ref.lock().unwrap();
+
+                                                if let Some(ref mut model) = *model_lock {
+                                                    match model.embed(documents, None) {
+                                                        Ok(embeddings) => {
+                                                            if let Some(vector) = embeddings.first() {
+                                                                match serde_json::to_string(&vector) {
+                                                                    Ok(json_str) => {
+                                                                        vector_json = json_str;
+                                                                        println!("Generated {} dim vector", vector.len());
+                                                                    }
+                                                                    Err(e) => eprintln!("JSON Error: {}", e),
+                                                                }
+                                                            }
+                                                        }
+                                                        Err(e) => eprintln!("Embedding Error: {}", e),
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
 
                                     match conn.execute(
-                                        "INSERT INTO screenshots (file_path, hash, timestamp, ocr_text) VALUES (?1, ?2, ?3, ?4)",
-                                        params![file_path_str, current_hash, timestamp_str, ocr_text]
+                                        "INSERT INTO screenshots (file_path, hash, timestamp, ocr_text, vector_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                                        params![file_path_str, current_hash, timestamp_str, ocr_text, vector_json]
                                     ) {
                                         Ok(_) => {
                                             let elapsed = start.elapsed();
-                                            println!("Saved to DB: {} ({:?}) | OCR: {} chars", 
-                                                filename, elapsed, ocr_text.len());
+                                            println!("{} ({:?})", filename, elapsed);
                                         }
                                         Err(e) => eprintln!("DB Error: {}", e),
                                     }
@@ -136,9 +180,9 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
 
 #[tauri::command]
 fn toggle_recording_state(state: tauri::State<Arc<AppState>>) -> bool {
-    let current = state.is_recording_video.load(Ordering::Relaxed);
+    let current = state.is_recording_video.load(Ordering::Acquire);
     let new_state = !current;
-    state.is_recording_video.store(new_state, Ordering::Relaxed);
+    state.is_recording_video.store(new_state, Ordering::Release);
     
     println!("{}", if new_state { "Video mode: ON" } else { "Video mode: OFF" });
     new_state
@@ -146,7 +190,7 @@ fn toggle_recording_state(state: tauri::State<Arc<AppState>>) -> bool {
 
 #[tauri::command]
 fn get_recording_state(state: tauri::State<Arc<AppState>>) -> bool {
-    state.is_recording_video.load(Ordering::Relaxed)
+    state.is_recording_video.load(Ordering::Acquire)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -161,17 +205,40 @@ pub fn run() {
             }
             
             println!("═══════════════════════════════════════");
-            println!("  Project Recall v0.7.0");
-            println!("  Now with SQLite Storage!");
+            println!("  Project Recall v0.8.0");
+            println!("  Now with Vector Embeddings!");
             println!("  Data Path: {:?}", base_path);
             println!("═══════════════════════════════════════");
 
             let state = Arc::new(AppState {
                 is_recording_video: AtomicBool::new(false),
+                is_model_ready: AtomicBool::new(false),
                 base_path: base_path,
+                model: Arc::new(Mutex::new(None)),
             });
 
             app.manage(state.clone());
+
+            let state_for_model = state.clone();
+            thread::spawn(move || {
+                println!("Loading embedding model in background...");
+                let mut options = InitOptions::default();
+                options.model_name = EmbeddingModel::AllMiniLML6V2;
+                options.show_download_progress = true;
+                
+                match TextEmbedding::try_new(options) {
+                    Ok(model) => {
+                        let mut model_guard = state_for_model.model.lock().unwrap();
+                        *model_guard = Some(model);
+                        state_for_model.is_model_ready.store(true, Ordering::Release);
+                        println!("Embedding model ready!");
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to load embedding model: {}", e);
+                    }
+                }
+            });
+
             start_background_capture(app.handle(), state);
             
             Ok(())
