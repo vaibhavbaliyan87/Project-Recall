@@ -1,10 +1,22 @@
 "use client";
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Circle, Settings } from "lucide-react";
+import { Circle, Settings, Search, Loader2 } from "lucide-react";
+
+interface SearchResult {
+  id: number;
+  file_path: string;
+  timestamp: string;
+  ocr_text: string | null;
+  score: number;
+  image_base64: string | null;
+}
 
 export default function Home() {
   const [isRecording, setIsRecording] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
 
   async function toggleRecording() {
     try {
@@ -13,6 +25,19 @@ export default function Home() {
     } catch (e) {
       console.error("Failed to toggle recording:", e);
     }
+  }
+
+  async function handleSearch() {
+    if (!searchQuery.trim()) return;
+    
+    setIsSearching(true);
+    try {
+      const results = await invoke("search_screenshots", { query: searchQuery });
+      setSearchResults(results as SearchResult[]);
+    } catch (e) {
+      console.error("Search failed:", e);
+    }
+    setIsSearching(false);
   }
 
   return (
@@ -47,18 +72,70 @@ export default function Home() {
         </div>
       </header>
 
-      <main className="flex-1 flex flex-col items-center justify-center p-6 pt-20 max-w-2xl mx-auto w-full">
-        <div className="text-center">
-          <h1 className="text-3xl font-bold mb-4">Project Recall</h1>
-          <p className="text-neutral-400 mb-2">
-            {isRecording 
-              ? "Video recording mode active. Screenshots paused." 
-              : "Capturing screenshots every 2 seconds."}
-          </p>
-          <p className="text-neutral-600 text-sm">
-            Images are resized to 1080p grayscale for optimal storage.
-          </p>
+      <main className="flex-1 flex flex-col p-6 pt-20 max-w-4xl mx-auto w-full">
+        <div className="mb-6">
+          <div className="relative">
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleSearch()}
+              placeholder="Search your screen history..."
+              className="w-full bg-neutral-900 border border-neutral-800 rounded-xl py-3.5 pl-4 pr-12 text-sm text-white placeholder:text-neutral-600 focus:outline-none focus:border-neutral-700 focus:ring-1 focus:ring-neutral-700 transition-all duration-200"
+            />
+            <button
+              onClick={handleSearch}
+              disabled={isSearching}
+              className="absolute right-2 top-1/2 -translate-y-1/2 p-2 bg-blue-600 hover:bg-blue-500 disabled:bg-neutral-800 rounded-lg text-white transition-all duration-200"
+            >
+              {isSearching ? <Loader2 size={16} className="animate-spin" /> : <Search size={16} />}
+            </button>
+          </div>
         </div>
+
+        {searchResults.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {searchResults.map((result) => (
+              <div
+                key={result.id}
+                className="bg-neutral-900/50 border border-neutral-800/50 rounded-xl overflow-hidden"
+              >
+                {result.image_base64 && (
+                  <img
+                    src={result.image_base64}
+                    alt="Screenshot"
+                    className="w-full h-40 object-cover"
+                  />
+                )}
+                <div className="p-4">
+                  <div className="flex justify-between items-start mb-2">
+                    <span className="text-xs text-neutral-500">{result.timestamp}</span>
+                    <span className="text-xs text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded">
+                      {(result.score * 100).toFixed(0)}% match
+                    </span>
+                  </div>
+                  {result.ocr_text && (
+                    <p className="text-xs text-neutral-400 line-clamp-3">
+                      {result.ocr_text.substring(0, 150)}...
+                    </p>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {searchResults.length === 0 && !isSearching && (
+          <div className="text-center py-20">
+            <h1 className="text-2xl font-bold mb-4">Project Recall</h1>
+            <p className="text-neutral-400 mb-2">
+              Search your screen history using natural language.
+            </p>
+            <p className="text-neutral-600 text-sm">
+              Try: "email from the dean" or "code editor with python"
+            </p>
+          </div>
+        )}
       </main>
 
       <footer className="py-4 text-center text-xs text-neutral-700 border-t border-neutral-900">

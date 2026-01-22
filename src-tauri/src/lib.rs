@@ -10,13 +10,36 @@ use image::imageops::FilterType;
 use rusty_tesseract::{Args, Image};
 use rusqlite::{params, Connection};
 use fastembed::{TextEmbedding, InitOptions, EmbeddingModel};
+use serde::Serialize;
 use serde_json;
+use base64::{Engine as _, engine::general_purpose};
 
 struct AppState {
     is_recording_video: AtomicBool,
     is_model_ready: AtomicBool,
     base_path: std::path::PathBuf,
     model: Arc<Mutex<Option<TextEmbedding>>>,
+}
+
+#[derive(Serialize)]
+struct ScreenshotData {
+    id: i32,
+    file_path: String,
+    timestamp: String,
+    ocr_text: Option<String>,
+    score: f32,
+    image_base64: Option<String>,
+}
+
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    let dot_product: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let magnitude_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let magnitude_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+
+    if magnitude_a == 0.0 || magnitude_b == 0.0 {
+        return 0.0;
+    }
+    dot_product / (magnitude_a * magnitude_b)
 }
 
 fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
@@ -27,9 +50,7 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
         fs::create_dir_all(&storage_path).expect("Failed to create screenshot directory");
     }
 
-    println!("Full pipeline initialized: Capture -> OCR -> Embed -> Store");
-    println!("   Screenshots: {:?}", storage_path);
-    println!("   Database: {:?}", db_path);
+    println!("Full pipeline initialized");
 
     let path_clone = storage_path.clone();
     let model_ref = state.model.clone();
@@ -64,8 +85,6 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
             println!("Database migration complete!");
         }
 
-        println!("Database ready with vector support!");
-
         let mut last_hash: String = String::new();
         let mut was_paused = false;
 
@@ -97,12 +116,7 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
             if let Some(monitor) = monitors.first() {
                 match monitor.capture_image() {
                     Ok(raw_image) => {
-                        let resized = image::imageops::resize(
-                            &raw_image, 
-                            1920, 
-                            1080, 
-                            FilterType::Lanczos3
-                        );
+                        let resized = image::imageops::resize(&raw_image, 1920, 1080, FilterType::Lanczos3);
                         let processed = image::DynamicImage::ImageRgba8(resized).grayscale();
 
                         let mut hasher = Sha256::new();
@@ -139,10 +153,7 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
                                                         Ok(embeddings) => {
                                                             if let Some(vector) = embeddings.first() {
                                                                 match serde_json::to_string(&vector) {
-                                                                    Ok(json_str) => {
-                                                                        vector_json = json_str;
-                                                                        println!("Generated {} dim vector", vector.len());
-                                                                    }
+                                                                    Ok(json_str) => vector_json = json_str,
                                                                     Err(e) => eprintln!("JSON Error: {}", e),
                                                                 }
                                                             }
@@ -179,6 +190,102 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
 }
 
 #[tauri::command]
+fn search_screenshots(query: String, state: tauri::State<Arc<AppState>>) -> Vec<ScreenshotData> {
+    println!("Searching for: '{}'", query);
+
+    let db_path = state.base_path.join("history.db");
+    let conn = match Connection::open(db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Failed to open DB: {}", e);
+            return vec![];
+        }
+    };
+
+    if !state.is_model_ready.load(Ordering::Acquire) {
+        println!("Embedding model still loading, please wait...");
+        return vec![];
+    }
+
+    let query_vector: Vec<f32>;
+    {
+        let mut model_lock = state.model.lock().unwrap();
+        if let Some(ref mut model) = *model_lock {
+            match model.embed(vec![query], None) {
+                Ok(embeddings) => {
+                    if let Some(v) = embeddings.first() {
+                        query_vector = v.clone();
+                    } else {
+                        return vec![];
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Embedding failed: {}", e);
+                    return vec![];
+                }
+            }
+        } else {
+            return vec![];
+        }
+    }
+
+    let mut stmt = match conn.prepare(
+        "SELECT id, file_path, timestamp, ocr_text, vector_json FROM screenshots WHERE vector_json != ''"
+    ) {
+        Ok(s) => s,
+        Err(_) => return vec![],
+    };
+
+    let rows = stmt.query_map([], |row| {
+        let id: i32 = row.get(0)?;
+        let file_path: String = row.get(1)?;
+        let timestamp: String = row.get(2)?;
+        let ocr_text: Option<String> = row.get(3)?;
+        let vector_json: String = row.get(4)?;
+        Ok((id, file_path, timestamp, ocr_text, vector_json))
+    });
+
+    let mut results: Vec<ScreenshotData> = Vec::new();
+
+    if let Ok(row_iter) = rows {
+        for row_result in row_iter {
+            if let Ok((id, path, time, text, vec_json)) = row_result {
+                if let Ok(db_vector) = serde_json::from_str::<Vec<f32>>(&vec_json) {
+                    let similarity = cosine_similarity(&query_vector, &db_vector);
+
+                    if similarity > 0.3 {
+                        let mut base64_string = None;
+                        if std::path::Path::new(&path).exists() {
+                            if let Ok(image_bytes) = fs::read(&path) {
+                                let b64 = general_purpose::STANDARD.encode(&image_bytes);
+                                base64_string = Some(format!("data:image/jpeg;base64,{}", b64));
+                            }
+                        }
+
+                        results.push(ScreenshotData {
+                            id,
+                            file_path: path,
+                            timestamp: time,
+                            ocr_text: text,
+                            score: similarity,
+                            image_base64: base64_string,
+                        });
+                    }
+                }
+            }
+        }
+
+        results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        
+        let top_results: Vec<ScreenshotData> = results.into_iter().take(20).collect();
+        println!("Found {} relevant results", top_results.len());
+        top_results
+    } else {
+        vec![]
+    }
+}
+
+#[tauri::command]
 fn toggle_recording_state(state: tauri::State<Arc<AppState>>) -> bool {
     let current = state.is_recording_video.load(Ordering::Acquire);
     let new_state = !current;
@@ -205,8 +312,8 @@ pub fn run() {
             }
             
             println!("═══════════════════════════════════════");
-            println!("  Project Recall v0.8.0");
-            println!("  Now with Vector Embeddings!");
+            println!("  Project Recall v0.9.0");
+            println!("  Now with Semantic Search!");
             println!("  Data Path: {:?}", base_path);
             println!("═══════════════════════════════════════");
 
@@ -231,7 +338,7 @@ pub fn run() {
                         let mut model_guard = state_for_model.model.lock().unwrap();
                         *model_guard = Some(model);
                         state_for_model.is_model_ready.store(true, Ordering::Release);
-                        println!("Embedding model ready!");
+                        println!("Ready for semantic search!");
                     }
                     Err(e) => {
                         eprintln!("Failed to load embedding model: {}", e);
@@ -245,7 +352,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             toggle_recording_state,
-            get_recording_state
+            get_recording_state,
+            search_screenshots
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
