@@ -2,6 +2,7 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Circle, Settings, Search, Loader2 } from "lucide-react";
+import Link from "next/link";
 
 interface SearchResult {
   id: number;
@@ -66,9 +67,12 @@ export default function Home() {
             {isRecording ? "Recording" : "Record"}
           </button>
           
-          <button className="p-2 bg-neutral-900 rounded-lg hover:bg-neutral-800 text-neutral-500 hover:text-neutral-300 transition-all duration-200 border border-neutral-800">
+          <Link
+            href="/settings"
+            className="p-2 bg-neutral-900 rounded-lg hover:bg-neutral-800 text-neutral-500 hover:text-neutral-300 transition-all duration-200 border border-neutral-800"
+          >
             <Settings size={16} />
-          </button>
+          </Link>
         </div>
       </header>
 
@@ -86,7 +90,7 @@ export default function Home() {
             <button
               onClick={handleSearch}
               disabled={isSearching}
-              className="absolute right-2 top-1/2 -translate-y-1/2 p-2 bg-blue-600 hover:bg-blue-500 disabled:bg-neutral-800 rounded-lg text-white transition-all duration-200"
+              className="absolute right-2 top-1/2 -translate-y-1/2 p-2 bg-neutral-700 hover:bg-neutral-600 disabled:bg-neutral-800 rounded-lg text-white transition-all duration-200"
             >
               {isSearching ? <Loader2 size={16} className="animate-spin" /> : <Search size={16} />}
             </button>
@@ -132,7 +136,7 @@ export default function Home() {
               Search your screen history using natural language.
             </p>
             <p className="text-neutral-600 text-sm">
-              Try: "email from the dean" or "code editor with python"
+              Try: "email from the dean" or "mail regarding internship"
             </p>
           </div>
         )}

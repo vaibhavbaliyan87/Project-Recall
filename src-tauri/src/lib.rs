@@ -31,6 +31,12 @@ struct ScreenshotData {
     image_base64: Option<String>,
 }
 
+#[derive(Serialize, serde::Deserialize, Clone)]
+struct AppSettings {
+    model_name: String,
+    prompt_style: String,
+}
+
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     let dot_product: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
     let magnitude_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -276,7 +282,6 @@ fn search_screenshots(query: String, state: tauri::State<Arc<AppState>>) -> Vec<
         }
 
         results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        
         let top_results: Vec<ScreenshotData> = results.into_iter().take(20).collect();
         println!("Found {} relevant results", top_results.len());
         top_results
@@ -300,9 +305,43 @@ fn get_recording_state(state: tauri::State<Arc<AppState>>) -> bool {
     state.is_recording_video.load(Ordering::Acquire)
 }
 
+#[tauri::command]
+fn get_settings(state: tauri::State<Arc<AppState>>) -> AppSettings {
+    let path = state.base_path.join("settings.json");
+
+    if path.exists() {
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(settings) = serde_json::from_str(&content) {
+                return settings;
+            }
+        }
+    }
+
+    AppSettings {
+        model_name: "Llama-3.2-3B-Instruct.Q4_K_M.gguf".to_string(),
+        prompt_style: "default".to_string(),
+    }
+}
+
+#[tauri::command]
+fn save_settings(settings: AppSettings, state: tauri::State<Arc<AppState>>) -> bool {
+    let path = state.base_path.join("settings.json");
+
+    if let Ok(json) = serde_json::to_string_pretty(&settings) {
+        if fs::write(path, json).is_ok() {
+            println!("Settings saved");
+            return true;
+        }
+    }
+    eprintln!("Failed to save settings");
+    false
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let base_path = app.path().app_data_dir()
                 .expect("Failed to get AppData directory");
@@ -312,8 +351,8 @@ pub fn run() {
             }
             
             println!("═══════════════════════════════════════");
-            println!("  Project Recall v0.9.0");
-            println!("  Now with Semantic Search!");
+            println!("  Project Recall v0.10.0");
+            println!("  Now with Settings!");
             println!("  Data Path: {:?}", base_path);
             println!("═══════════════════════════════════════");
 
@@ -338,7 +377,7 @@ pub fn run() {
                         let mut model_guard = state_for_model.model.lock().unwrap();
                         *model_guard = Some(model);
                         state_for_model.is_model_ready.store(true, Ordering::Release);
-                        println!("Ready for semantic search!");
+                        println!("Ready!");
                     }
                     Err(e) => {
                         eprintln!("Failed to load embedding model: {}", e);
@@ -353,7 +392,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             toggle_recording_state,
             get_recording_state,
-            search_screenshots
+            search_screenshots,
+            get_settings,
+            save_settings
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
