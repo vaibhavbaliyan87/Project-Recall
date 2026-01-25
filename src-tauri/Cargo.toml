@@ -1,6 +1,6 @@
 [package]
 name = "project-recall"
-version = "0.10.0"
+version = "0.11.0"
 description = "An offline semantic indexing engine built with Tauri."
 authors = ["Vaibhav Kumar Baliyan"]
 edition = "2024"

@@ -7,11 +7,12 @@ use xcap::Monitor;
 use sha2::{Sha256, Digest};
 use std::sync::atomic::{AtomicBool, Ordering};
 use image::imageops::FilterType;
-use rusty_tesseract::{Args, Image};
 use rusqlite::{params, Connection};
+use rusty_tesseract::{Args, Image};
 use fastembed::{TextEmbedding, InitOptions, EmbeddingModel};
 use serde::Serialize;
 use serde_json;
+use std::process::{Command, Child};
 use base64::{Engine as _, engine::general_purpose};
 
 struct AppState {
@@ -19,6 +20,7 @@ struct AppState {
     is_model_ready: AtomicBool,
     base_path: std::path::PathBuf,
     model: Arc<Mutex<Option<TextEmbedding>>>,
+    recording_process: Arc<Mutex<Option<Child>>>,
 }
 
 #[derive(Serialize)]
@@ -56,7 +58,7 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
         fs::create_dir_all(&storage_path).expect("Failed to create screenshot directory");
     }
 
-    println!("Full pipeline initialized");
+    println!("Full pipeline with video support initialized");
 
     let path_clone = storage_path.clone();
     let model_ref = state.model.clone();
@@ -83,12 +85,11 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
             .unwrap()
             .filter_map(|r| r.ok())
             .collect();
-        
+
         if !columns.contains(&"vector_json".to_string()) {
-            println!("Migrating database: Adding vector_json column...");
             conn.execute("ALTER TABLE screenshots ADD COLUMN vector_json TEXT", [])
                 .expect("Failed to add vector_json column");
-            println!("Database migration complete!");
+            println!("Migrated database: added vector_json column");
         }
 
         let mut last_hash: String = String::new();
@@ -97,11 +98,15 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
         loop {
             thread::sleep(Duration::from_secs(2));
 
+            if !state.is_model_ready.load(Ordering::Acquire) {
+                continue;
+            }
+
             let is_paused = state.is_recording_video.load(Ordering::Acquire);
             
             if is_paused {
                 if !was_paused {
-                    println!("Screenshots paused");
+                    println!("Screenshots paused (video recording active)");
                     was_paused = true;
                 }
                 continue;
@@ -150,7 +155,7 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
                                         if let Ok(text) = rusty_tesseract::image_to_string(&img, &args) {
                                             ocr_text = text.trim().to_string();
 
-                                            if !ocr_text.is_empty() && state.is_model_ready.load(Ordering::Acquire) {
+                                            if !ocr_text.is_empty() {
                                                 let documents = vec![ocr_text.clone()];
                                                 let mut model_lock = model_ref.lock().unwrap();
 
@@ -208,11 +213,6 @@ fn search_screenshots(query: String, state: tauri::State<Arc<AppState>>) -> Vec<
         }
     };
 
-    if !state.is_model_ready.load(Ordering::Acquire) {
-        println!("Embedding model still loading, please wait...");
-        return vec![];
-    }
-
     let query_vector: Vec<f32>;
     {
         let mut model_lock = state.model.lock().unwrap();
@@ -231,6 +231,7 @@ fn search_screenshots(query: String, state: tauri::State<Arc<AppState>>) -> Vec<
                 }
             }
         } else {
+            eprintln!("Model not loaded");
             return vec![];
         }
     }
@@ -296,7 +297,77 @@ fn toggle_recording_state(state: tauri::State<Arc<AppState>>) -> bool {
     let new_state = !current;
     state.is_recording_video.store(new_state, Ordering::Release);
     
-    println!("{}", if new_state { "Video mode: ON" } else { "Video mode: OFF" });
+    let mut process_guard = state.recording_process.lock().unwrap();
+
+    if new_state {
+        println!("Starting video recording...");
+
+        let now = Local::now();
+        let filename = format!("video_{}.mp4", now.format("%Y-%m-%d_%H-%M-%S"));
+        let video_path = state.base_path.join("videos");
+
+        if !video_path.exists() {
+            let _ = fs::create_dir_all(&video_path);
+        }
+
+        let file_path = video_path.join(filename);
+        let file_path_str = file_path.to_string_lossy().to_string();
+
+        let child = Command::new("ffmpeg")
+            .args(&[
+                "-f", "gdigrab",
+                "-framerate", "30",
+                "-i", "desktop",
+                "-c:v", "libx264",
+                "-preset", "ultrafast",
+                "-y", &file_path_str,
+            ])
+            .spawn();
+
+        match child {
+            Ok(process) => {
+                *process_guard = Some(process);
+                println!("FFmpeg started: {}", file_path_str);
+
+                let video_text = "Video Recording MP4";
+                let mut video_vector_json = "[]".to_string();
+
+                if let Ok(mut model_lock) = state.model.lock() {
+                    if let Some(model) = model_lock.as_mut() {
+                        if let Ok(embeddings) = model.embed(vec![video_text.to_string()], None) {
+                            if let Some(vec) = embeddings.first() {
+                                if let Ok(json) = serde_json::to_string(&vec) {
+                                    video_vector_json = json;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let db_path = state.base_path.join("history.db");
+                if let Ok(conn) = Connection::open(db_path) {
+                    let timestamp_str = now.format("%Y-%m-%d %H:%M:%S.%3f").to_string();
+                    let _ = conn.execute(
+                        "INSERT INTO screenshots (file_path, hash, timestamp, ocr_text, vector_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![file_path_str, "VIDEO_HASH", timestamp_str, video_text, video_vector_json]
+                    );
+                    println!("Video logged to database");
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to start FFmpeg: {}", e);
+                state.is_recording_video.store(false, Ordering::Release);
+                return false;
+            }
+        }
+    } else {
+        println!("Stopping video recording...");
+        if let Some(mut child) = process_guard.take() {
+            let _ = child.kill();
+            println!("Video saved");
+        }
+    }
+
     new_state
 }
 
@@ -351,8 +422,8 @@ pub fn run() {
             }
             
             println!("═══════════════════════════════════════");
-            println!("  Project Recall v0.10.0");
-            println!("  Now with Settings!");
+            println!("  Project Recall v0.11.0");
+            println!("  Now with Video Recording!");
             println!("  Data Path: {:?}", base_path);
             println!("═══════════════════════════════════════");
 
@@ -361,31 +432,28 @@ pub fn run() {
                 is_model_ready: AtomicBool::new(false),
                 base_path: base_path,
                 model: Arc::new(Mutex::new(None)),
+                recording_process: Arc::new(Mutex::new(None)),
             });
 
             app.manage(state.clone());
+            start_background_capture(app.handle(), state.clone());
 
             let state_for_model = state.clone();
+            println!("Loading embedding model in background...");
             thread::spawn(move || {
-                println!("Loading embedding model in background...");
                 let mut options = InitOptions::default();
                 options.model_name = EmbeddingModel::AllMiniLML6V2;
                 options.show_download_progress = true;
                 
                 match TextEmbedding::try_new(options) {
                     Ok(model) => {
-                        let mut model_guard = state_for_model.model.lock().unwrap();
-                        *model_guard = Some(model);
+                        *state_for_model.model.lock().unwrap() = Some(model);
                         state_for_model.is_model_ready.store(true, Ordering::Release);
-                        println!("Ready!");
+                        println!("Embedding model ready!");
                     }
-                    Err(e) => {
-                        eprintln!("Failed to load embedding model: {}", e);
-                    }
+                    Err(e) => eprintln!("Failed to load embedding model: {}", e),
                 }
             });
-
-            start_background_capture(app.handle(), state);
             
             Ok(())
         })
