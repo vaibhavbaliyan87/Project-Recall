@@ -14,15 +14,18 @@ use serde::Serialize;
 use serde_json;
 use std::process::{Command, Child};
 use base64::{Engine as _, engine::general_purpose};
+mod ai;
+use ai::LocalAI;
 
 struct AppState {
     is_recording_video: AtomicBool,
+    is_ai_busy: AtomicBool,
     is_model_ready: AtomicBool,
     base_path: std::path::PathBuf,
     model: Arc<Mutex<Option<TextEmbedding>>>,
     recording_process: Arc<Mutex<Option<Child>>>,
+    llm: Arc<Mutex<Option<LocalAI>>>,
 }
-
 #[derive(Serialize)]
 struct ScreenshotData {
     id: i32,
@@ -408,6 +411,58 @@ fn save_settings(settings: AppSettings, state: tauri::State<Arc<AppState>>) -> b
     false
 }
 
+#[tauri::command]
+fn load_settings_from_path(path: &std::path::Path) -> AppSettings {
+    if path.exists() {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if let Ok(settings) = serde_json::from_str(&content) {
+                return settings;
+            }
+        }
+    }
+    AppSettings {
+        model_name: "models/Llama-3.2-1B-Instruct-Q4_K_M.gguf".to_string(),
+        prompt_style: "default".to_string(),
+    }
+}
+
+#[tauri::command]
+async fn init_ai(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
+    let state_arc = state.inner().clone();
+    state_arc.is_ai_busy.store(true, Ordering::Relaxed);
+
+    let settings_path = state_arc.base_path.join("settings.json");
+    let settings = load_settings_from_path(&settings_path);
+    
+    let model_path = std::path::PathBuf::from(&settings.model_name);
+
+    if !model_path.exists() {
+        state_arc.is_ai_busy.store(false, Ordering::Relaxed);
+        return Err(format!("Model not found: {:?}", model_path));
+    }
+
+    println!("Loading AI from: {:?}", model_path);
+
+    let result = std::thread::spawn(move || {
+        match LocalAI::load(model_path) {
+            Ok(brain) => {
+                *state_arc.llm.lock().unwrap() = Some(brain);
+                state_arc.is_ai_busy.store(false, Ordering::Relaxed);
+                Ok("AI Brain loaded!".to_string())
+            }
+            Err(e) => {
+                state_arc.is_ai_busy.store(false, Ordering::Relaxed);
+                Err(format!("Failed to load AI: {}", e))
+            }
+        }
+    }).join();
+
+    match result {
+        Ok(inner) => inner,
+        Err(_) => Err("Thread panic during AI load".to_string())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -422,17 +477,19 @@ pub fn run() {
             }
             
             println!("═══════════════════════════════════════");
-            println!("  Project Recall v0.11.0");
+            println!("  Project Recall v0.12.0");
             println!("  Now with Video Recording!");
             println!("  Data Path: {:?}", base_path);
             println!("═══════════════════════════════════════");
 
             let state = Arc::new(AppState {
                 is_recording_video: AtomicBool::new(false),
+                is_ai_busy: AtomicBool::new(false),
                 is_model_ready: AtomicBool::new(false),
                 base_path: base_path,
                 model: Arc::new(Mutex::new(None)),
                 recording_process: Arc::new(Mutex::new(None)),
+                llm: Arc::new(Mutex::new(None)),
             });
 
             app.manage(state.clone());
@@ -462,7 +519,8 @@ pub fn run() {
             get_recording_state,
             search_screenshots,
             get_settings,
-            save_settings
+            save_settings,
+            init_ai
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
