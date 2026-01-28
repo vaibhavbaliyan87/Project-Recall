@@ -1,7 +1,9 @@
+mod ai;
+use ai::LocalAI;
 use std::{thread, time::Duration};
 use std::fs;
 use std::sync::{Arc, Mutex};
-use tauri::{Manager, AppHandle};
+use tauri::{Manager, AppHandle, Emitter};
 use chrono::Local;
 use xcap::Monitor;
 use sha2::{Sha256, Digest};
@@ -14,8 +16,6 @@ use serde::Serialize;
 use serde_json;
 use std::process::{Command, Child};
 use base64::{Engine as _, engine::general_purpose};
-mod ai;
-use ai::LocalAI;
 
 struct AppState {
     is_recording_video: AtomicBool,
@@ -26,6 +26,7 @@ struct AppState {
     recording_process: Arc<Mutex<Option<Child>>>,
     llm: Arc<Mutex<Option<LocalAI>>>,
 }
+
 #[derive(Serialize)]
 struct ScreenshotData {
     id: i32,
@@ -61,7 +62,7 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
         fs::create_dir_all(&storage_path).expect("Failed to create screenshot directory");
     }
 
-    println!("Full pipeline with video support initialized");
+    println!("Full pipeline initialized");
 
     let path_clone = storage_path.clone();
     let model_ref = state.model.clone();
@@ -99,9 +100,19 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
         let mut was_paused = false;
 
         loop {
-            thread::sleep(Duration::from_secs(2));
+            if state.is_ai_busy.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            }
 
             if !state.is_model_ready.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+
+            thread::sleep(Duration::from_secs(2));
+
+            if state.is_ai_busy.load(Ordering::Acquire) {
                 continue;
             }
 
@@ -109,7 +120,7 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
             
             if is_paused {
                 if !was_paused {
-                    println!("Screenshots paused (video recording active)");
+                    println!("Screenshots paused");
                     was_paused = true;
                 }
                 continue;
@@ -164,14 +175,14 @@ fn start_background_capture(_app: &AppHandle, state: Arc<AppState>) {
 
                                                 if let Some(ref mut model) = *model_lock {
                                                     match model.embed(documents, None) {
-                                                        Ok(embeddings) => {
-                                                            if let Some(vector) = embeddings.first() {
-                                                                match serde_json::to_string(&vector) {
-                                                                    Ok(json_str) => vector_json = json_str,
-                                                                    Err(e) => eprintln!("JSON Error: {}", e),
-                                                                }
+                                                    Ok(embeddings) => {
+                                                        if let Some(vector) = embeddings.first() {
+                                                            match serde_json::to_string(&vector) {
+                                                                Ok(json_str) => vector_json = json_str,
+                                                                Err(e) => eprintln!("JSON Error: {}", e),
                                                             }
                                                         }
+                                                    }
                                                         Err(e) => eprintln!("Embedding Error: {}", e),
                                                     }
                                                 }
@@ -221,18 +232,18 @@ fn search_screenshots(query: String, state: tauri::State<Arc<AppState>>) -> Vec<
         let mut model_lock = state.model.lock().unwrap();
         if let Some(ref mut model) = *model_lock {
             match model.embed(vec![query], None) {
-                Ok(embeddings) => {
-                    if let Some(v) = embeddings.first() {
-                        query_vector = v.clone();
-                    } else {
-                        return vec![];
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Embedding failed: {}", e);
+            Ok(embeddings) => {
+                if let Some(v) = embeddings.first() {
+                    query_vector = v.clone();
+                } else {
                     return vec![];
                 }
             }
+            Err(e) => {
+                eprintln!("Embedding failed: {}", e);
+                return vec![];
+            }
+        }
         } else {
             eprintln!("Model not loaded");
             return vec![];
@@ -336,13 +347,13 @@ fn toggle_recording_state(state: tauri::State<Arc<AppState>>) -> bool {
                 let mut video_vector_json = "[]".to_string();
 
                 if let Ok(mut model_lock) = state.model.lock() {
-                    if let Some(model) = model_lock.as_mut() {
+                    if let Some(ref mut model) = *model_lock {
                         if let Ok(embeddings) = model.embed(vec![video_text.to_string()], None) {
-                            if let Some(vec) = embeddings.first() {
-                                if let Ok(json) = serde_json::to_string(&vec) {
-                                    video_vector_json = json;
-                                }
+                        if let Some(vec) = embeddings.first() {
+                            if let Ok(json) = serde_json::to_string(&vec) {
+                                video_vector_json = json;
                             }
+                        }
                         }
                     }
                 }
@@ -372,11 +383,6 @@ fn toggle_recording_state(state: tauri::State<Arc<AppState>>) -> bool {
     }
 
     new_state
-}
-
-#[tauri::command]
-fn get_recording_state(state: tauri::State<Arc<AppState>>) -> bool {
-    state.is_recording_video.load(Ordering::Acquire)
 }
 
 #[tauri::command]
@@ -412,24 +418,10 @@ fn save_settings(settings: AppSettings, state: tauri::State<Arc<AppState>>) -> b
 }
 
 #[tauri::command]
-fn load_settings_from_path(path: &std::path::Path) -> AppSettings {
-    if path.exists() {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            if let Ok(settings) = serde_json::from_str(&content) {
-                return settings;
-            }
-        }
-    }
-    AppSettings {
-        model_name: "models/Llama-3.2-1B-Instruct-Q4_K_M.gguf".to_string(),
-        prompt_style: "default".to_string(),
-    }
-}
-
-#[tauri::command]
 async fn init_ai(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
     let state_arc = state.inner().clone();
-    state_arc.is_ai_busy.store(true, Ordering::Relaxed);
+    state_arc.is_ai_busy.store(true, Ordering::Release);
+    state_arc.is_recording_video.store(false, Ordering::Release);
 
     let settings_path = state_arc.base_path.join("settings.json");
     let settings = load_settings_from_path(&settings_path);
@@ -437,29 +429,233 @@ async fn init_ai(state: tauri::State<'_, Arc<AppState>>) -> Result<String, Strin
     let model_path = std::path::PathBuf::from(&settings.model_name);
 
     if !model_path.exists() {
-        state_arc.is_ai_busy.store(false, Ordering::Relaxed);
-        return Err(format!("Model not found: {:?}", model_path));
+        state_arc.is_ai_busy.store(false, Ordering::Release);
+        return Err(format!("Model file not found at: {:?}\n\nPlease go to Settings and select a valid .gguf model file.", model_path));
     }
 
-    println!("Loading AI from: {:?}", model_path);
+    println!("Initializing AI from: {:?}", model_path);
 
-    let result = std::thread::spawn(move || {
-        match LocalAI::load(model_path) {
+    let result = thread::spawn(move || {
+        let load_result = LocalAI::load(model_path);
+        state_arc.is_ai_busy.store(false, Ordering::Release);
+
+        match load_result {
             Ok(brain) => {
-                *state_arc.llm.lock().unwrap() = Some(brain);
-                state_arc.is_ai_busy.store(false, Ordering::Relaxed);
-                Ok("AI Brain loaded!".to_string())
+                let mut llm_guard = state_arc.llm.lock().unwrap();
+                *llm_guard = Some(brain);
+                Ok("AI Loaded Successfully!".to_string())
             }
-            Err(e) => {
-                state_arc.is_ai_busy.store(false, Ordering::Relaxed);
-                Err(format!("Failed to load AI: {}", e))
-            }
+            Err(e) => Err(format!("Failed to load AI: {}", e)),
         }
     }).join();
 
     match result {
-        Ok(inner) => inner,
-        Err(_) => Err("Thread panic during AI load".to_string())
+        Ok(inner_result) => inner_result,
+        Err(_) => {
+            state.is_ai_busy.store(false, Ordering::Release);
+            Err("Thread panic during AI load".to_string())
+        }
+    }
+}
+
+fn extract_keywords(text: &str) -> Vec<String> {
+    let stop_words = ["the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
+        "have", "has", "had", "do", "does", "did", "will", "would", "could", "should",
+        "may", "might", "must", "shall", "can", "need", "dare", "ought", "used",
+        "to", "of", "in", "for", "on", "with", "at", "by", "from", "as", "into",
+        "through", "during", "before", "after", "above", "below", "between",
+        "under", "again", "further", "then", "once", "here", "there", "when",
+        "where", "why", "how", "all", "each", "few", "more", "most", "other",
+        "some", "such", "no", "nor", "not", "only", "own", "same", "so", "than",
+        "too", "very", "just", "and", "but", "if", "or", "because", "until",
+        "while", "this", "that", "these", "those", "am", "it", "its", "i", "me",
+        "my", "you", "your", "he", "him", "his", "she", "her", "we", "us", "our",
+        "they", "them", "their", "what", "which", "who", "whom", "about", "did",
+        "was", "looking", "searching", "watching", "reading", "recently", "today"];
+    
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 2 && !stop_words.contains(&w.as_ref()))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+#[tauri::command]
+async fn ask_ai(app_handle: tauri::AppHandle, prompt: String, state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
+    let state_arc = state.inner().clone();
+
+    println!("RAG Pipeline Started...");
+    state_arc.is_ai_busy.store(true, Ordering::Release);
+    state_arc.is_recording_video.store(false, Ordering::Release);
+
+    let db_path = state_arc.base_path.join("history.db");
+
+    thread::spawn(move || {
+        let mut context_text = String::new();
+        
+        if let Ok(conn) = Connection::open(db_path) {
+            let keywords = extract_keywords(&prompt);
+            println!("Keywords: {:?}", keywords);
+            
+            let mut matches: Vec<(f32, String, String, String)> = Vec::new();
+            let now = Local::now();
+
+            let mut stmt = conn.prepare(
+                "SELECT ocr_text, timestamp FROM screenshots 
+                 WHERE ocr_text != '' AND LENGTH(ocr_text) > 20
+                 ORDER BY timestamp DESC LIMIT 50"
+            ).unwrap();
+
+            if let Ok(rows) = stmt.query_map([], |row| {
+                let text: String = row.get(0)?;
+                let time: String = row.get(1)?;
+                Ok((text, time))
+            }) {
+                for row in rows {
+                    if let Ok((text, time)) = row {
+                        let text_lower = text.to_lowercase();
+                        
+                        let mut keyword_score: f32 = 0.0;
+                        let mut matched_keywords: Vec<String> = Vec::new();
+                        
+                        for kw in &keywords {
+                            if text_lower.contains(kw) {
+                                keyword_score += 0.25;
+                                matched_keywords.push(kw.clone());
+                            }
+                        }
+
+                        let recency_score = if let Ok(parsed_time) = chrono::NaiveDateTime::parse_from_str(&time, "%Y-%m-%d %H:%M:%S%.3f") {
+                            let age_minutes = (now.naive_local() - parsed_time).num_minutes();
+                            if age_minutes < 5 { 0.50 }
+                            else if age_minutes < 15 { 0.40 }
+                            else if age_minutes < 30 { 0.30 }
+                            else if age_minutes < 60 { 0.20 }
+                            else if age_minutes < 180 { 0.10 }
+                            else { 0.0 }
+                        } else { 0.0 };
+
+                        let final_score = keyword_score + recency_score;
+
+                        if final_score > 0.10 {
+                            let match_info = if matched_keywords.is_empty() {
+                                "recent".to_string()
+                            } else {
+                                matched_keywords.join(", ")
+                            };
+                            matches.push((final_score, text, time, match_info));
+                        }
+                    }
+                }
+            }
+
+            if matches.len() < 3 && !keywords.is_empty() {
+                println!("Text search found few results, trying vector search...");
+                
+                let query_vector: Option<Vec<f32>> = {
+                    let mut model_lock = state_arc.model.lock().unwrap();
+                    if let Some(model) = model_lock.as_mut() {
+                        match model.embed(vec![prompt.clone()], None) {
+                            Ok(embeddings) => embeddings.first().cloned(),
+                            Err(_) => None
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(q_vec) = query_vector {
+                    let mut stmt_vec = conn.prepare(
+                        "SELECT ocr_text, vector_json, timestamp FROM screenshots 
+                         WHERE vector_json != '' AND ocr_text != '' 
+                         ORDER BY timestamp DESC LIMIT 30"
+                    ).unwrap();
+
+                    let rows: Vec<(String, String, String)> = stmt_vec.query_map([], |row| {
+                        let text: String = row.get(0)?;
+                        let vec_json: String = row.get(1)?;
+                        let time: String = row.get(2)?;
+                        Ok((text, vec_json, time))
+                    }).unwrap().filter_map(|r| r.ok()).collect();
+
+                    for (text, vec_json, time) in rows {
+                        if text.len() < 20 { continue; }
+                        let already_exists = matches.iter().any(|(_, t, _, _)| t == &text);
+                        if already_exists { continue; }
+
+                        if let Ok(db_vec) = serde_json::from_str::<Vec<f32>>(&vec_json) {
+                            let semantic_score = cosine_similarity(&q_vec, &db_vec);
+                            
+                            let recency_boost = if let Ok(parsed_time) = chrono::NaiveDateTime::parse_from_str(&time, "%Y-%m-%d %H:%M:%S%.3f") {
+                                let age_minutes = (now.naive_local() - parsed_time).num_minutes();
+                                if age_minutes < 30 { 0.15 } else { 0.0 }
+                            } else { 0.0 };
+
+                            let final_score = semantic_score + recency_boost;
+                            if final_score > 0.35 {
+                                matches.push((final_score, text, time, "semantic".to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            matches.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            if !matches.is_empty() {
+                context_text.push_str("\n--- SCREEN HISTORY ---\n");
+                for (i, (_score, text, time, match_type)) in matches.iter().take(3).enumerate() {
+                    let clean_text = text.replace("\n", " ").replace("  ", " ");
+                    let truncate_len = clean_text.len().min(250);
+                    context_text.push_str(&format!("{}. [{}] {}: \"{}\"\n", 
+                        i+1, time, match_type, &clean_text[..truncate_len]));
+                }
+                context_text.push_str("----------------------\n");
+                println!("Found {} matches. Top: {} ({:.0}%)", matches.len(), matches[0].3, matches[0].0 * 100.0);
+            } else {
+                println!("No relevant memories found.");
+            }
+        }
+
+        let mut llm_guard = state_arc.llm.lock().unwrap();
+
+        if let Some(brain) = llm_guard.as_mut() {
+            let final_prompt = if context_text.is_empty() {
+                prompt
+            } else {
+                format!(
+                    "Based on the user's screen history below, provide a detailed and helpful answer.\n{}\nQuestion: {}\nAnswer:",
+                    context_text,
+                    prompt
+                )
+            };
+
+            let _ = brain.generate_response(&final_prompt, |token| {
+                let _ = app_handle.emit("ai_token", token);
+            });
+        } else {
+            let _ = app_handle.emit("ai_token", "Error: AI not loaded. Please initialize first.");
+        }
+
+        println!("AI done, resuming screenshots.");
+        state_arc.is_ai_busy.store(false, Ordering::Release);
+        let _ = app_handle.emit("ai_done", true);
+    });
+
+    Ok(())
+}
+
+fn load_settings_from_path(path: &std::path::Path) -> AppSettings {
+    if path.exists() {
+        if let Ok(content) = fs::read_to_string(path) {
+            if let Ok(settings) = serde_json::from_str(&content) {
+                return settings;
+            }
+        }
+    }
+    AppSettings {
+        model_name: "Llama-3.2-3B-Instruct.Q4_K_M.gguf".to_string(),
+        prompt_style: "default".to_string(),
     }
 }
 
@@ -477,8 +673,8 @@ pub fn run() {
             }
             
             println!("═══════════════════════════════════════");
-            println!("  Project Recall v0.12.0");
-            println!("  Now with Video Recording!");
+            println!("  Project Recall v0.13.0");
+            println!("  Now with RAG Pipeline!");
             println!("  Data Path: {:?}", base_path);
             println!("═══════════════════════════════════════");
 
@@ -516,11 +712,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             toggle_recording_state,
-            get_recording_state,
             search_screenshots,
             get_settings,
             save_settings,
-            init_ai
+            init_ai,
+            ask_ai
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
